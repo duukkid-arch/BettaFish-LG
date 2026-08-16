@@ -6,6 +6,7 @@ from langchain_core.messages import SystemMessage
 
 from tools.llm import get_llm
 from tools.search import search_web
+from tools import usage
 from graph.state import OverallState
 
 
@@ -250,7 +251,8 @@ def devil_advocate_node(state: OverallState) -> dict:
                 "sources": [],
                 "confidence": 0.0,
             }],
-            "total_tokens": 50,
+            "challenges": [],
+            "total_tokens": 0,
         }
 
     evidence = "\n\n".join(
@@ -267,7 +269,8 @@ def devil_advocate_node(state: OverallState) -> dict:
         "summary": "",
     }
 
-    result = _subgraph.invoke(sub_initial)
+    with usage.scope() as tokens:
+        result = _subgraph.invoke(sub_initial)
 
     # Average challenge strength as confidence signal
     challenges = result.get("counter_arguments", [])
@@ -276,6 +279,9 @@ def devil_advocate_node(state: OverallState) -> dict:
     else:
         avg_strength = 0.0
 
+    # The structured challenges travel on state so the report node can persist
+    # them. Without this they died inside the subgraph and retro.py had nothing
+    # to grade — the whole "was the DA actually right" question needs them.
     return {
         "agent_results": [{
             "agent_name": "devil_advocate",
@@ -283,5 +289,6 @@ def devil_advocate_node(state: OverallState) -> dict:
             "sources": [],  # challenges may cite evidence inline but no clean URL list
             "confidence": round(avg_strength, 2),
         }],
-        "total_tokens": 1200,  # 4 claims × ~250 tokens each + synthesis
+        "challenges": challenges,
+        "total_tokens": tokens.total_tokens,
     }

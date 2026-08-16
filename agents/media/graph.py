@@ -5,6 +5,8 @@ from langgraph.graph import StateGraph, END, START
 from langchain_core.messages import SystemMessage
 
 from tools.llm import get_llm
+from tools import usage
+from analysis import media_metrics
 from graph.state import OverallState
 
 
@@ -13,6 +15,8 @@ class MediaState(TypedDict):
     directive: str
     prior_sources: List[str]      # URLs collected by Query
     prior_evidence: str
+    metrics: Dict[str, Any]       # computed by code, never by the model
+    metrics_block: str
     media_profile: Dict[str, Any]  # source diversity, narrative angles, etc.
     media_summary: str
 
@@ -29,20 +33,23 @@ Source URLs collected so far:
 Evidence content:
 {evidence}
 
-Profile the media landscape:
-1. source_diversity: how varied are the sources? ("high" / "medium" / "low")
-2. dominant_outlets: 2-4 outlets that appear most prominent (domain names in Chinese context if any)
-3. narrative_angles: 2-3 distinct angles being pushed (e.g. "技术突破叙事", "商业竞争叙事")
-4. tone_balance: overall tone leaning ("celebratory", "critical", "neutral", "mixed")
-5. echo_chamber_risk: are the sources reinforcing each other or genuinely independent? ("low" / "medium" / "high")
+以下指标**已由程序计算完成**，不得修改，也不得输出任何其他统计量：
+{metrics_block}
+
+Profile the media landscape. Your job is to INTERPRET the computed numbers
+above, not to produce numbers of your own:
+1. narrative_angles: 2-3 distinct angles being pushed (e.g. "技术突破叙事", "商业竞争叙事")
+2. tone_balance: overall tone leaning ("celebratory", "critical", "neutral", "mixed")
+3. interpretation: 1-2 sentences explaining what the computed concentration and
+   syndication numbers imply about the reliability of this evidence base
+
+绝对禁止：输出任何上面没有给出的百分比、比例或计数。凡是需要统计的量，只能引用上面的数字。
 
 Output STRICT JSON, nothing else:
 {{
-  "source_diversity": "...",
-  "dominant_outlets": ["...", "..."],
   "narrative_angles": ["...", "..."],
   "tone_balance": "...",
-  "echo_chamber_risk": "..."
+  "interpretation": "..."
 }}
 """
 
@@ -55,6 +62,7 @@ def profile_media(state: MediaState) -> dict:
         topic=state["topic"],
         urls=urls_text,
         evidence=state.get("prior_evidence") or "(no evidence)",
+        metrics_block=state.get("metrics_block") or "（无可用指标）",
     )
     resp = llm.invoke([SystemMessage(content=prompt)]).content.strip()
 
@@ -72,13 +80,19 @@ def profile_media(state: MediaState) -> dict:
         pass
 
     if not profile:
-        profile = {
-            "source_diversity": "unknown",
-            "dominant_outlets": [],
-            "narrative_angles": [],
-            "tone_balance": "unknown",
-            "echo_chamber_risk": "unknown",
-        }
+        profile = {"narrative_angles": [], "tone_balance": "unknown", "interpretation": ""}
+
+    # The quantitative half comes from code, so a model failure degrades the
+    # narrative reading without touching the numbers.
+    m = state.get("metrics") or {}
+    eci = m.get("echo_chamber_index") or {}
+    profile["n_domains"] = m.get("n_domains")
+    profile["n_independent_stories"] = m.get("n_independent_stories")
+    profile["syndication_rate"] = m.get("syndication_rate")
+    profile["hhi"] = m.get("hhi")
+    profile["domain_entropy"] = m.get("domain_entropy")
+    profile["echo_chamber_risk"] = eci.get("level", "unknown")
+    profile["dominant_outlets"] = [d for d, _ in (m.get("top_domains") or [])][:4]
 
     return {"media_profile": profile}
 
@@ -91,8 +105,10 @@ MEDIA_SUMMARY_PROMPT = """You are a media analyst writing for a sentiment analys
 Topic: {topic}
 Host directive: {directive}
 
+已计算的指标（**只能引用，不能新造数字**）：
+{metrics_block}
+
 Media profile:
-- 信源多样性: {diversity}
 - 主导媒体: {outlets}
 - 叙事角度: {angles}
 - 整体基调: {tone}
@@ -100,11 +116,13 @@ Media profile:
 
 Write a 200-280 word Chinese summary that:
 1. Describes WHO is shaping the narrative (which outlets / angles dominate)
-2. Identifies whether the discourse is genuinely diverse or echo-chamber-driven
+2. 用上面的**独立故事簇数**和**转载率**说明这批证据里有多少是真正独立的观察，
+   而不是同一篇稿子的多家转载
 3. Flags any narrative angle that the prior agents may have underweighted
 4. Does NOT repeat the underlying facts about {topic} itself — focus on the media-LEVEL pattern
 
 Be specific. Avoid generic phrases like "媒体广泛报道".
+不要输出任何上面没有给出的百分比或计数。
 """
 
 
@@ -115,7 +133,7 @@ def synthesize_media(state: MediaState) -> dict:
     prompt = MEDIA_SUMMARY_PROMPT.format(
         topic=state["topic"],
         directive=state.get("directive") or "Analyze the media landscape.",
-        diversity=p.get("source_diversity", "?"),
+        metrics_block=state.get("metrics_block") or "（无可用指标）",
         outlets=", ".join(p.get("dominant_outlets", [])) or "未识别",
         angles=", ".join(p.get("narrative_angles", [])) or "未识别",
         tone=p.get("tone_balance", "?"),
@@ -159,26 +177,39 @@ def media_agent_node(state: OverallState) -> dict:
         prior_sources.extend(r.get("sources", []))
         evidence_pieces.append(f"[{r['agent_name']}]\n{r['content']}")
 
+    # Metrics come from the retrieved documents, not from agent summaries.
+    # Devil's Advocate counter-searches are excluded: they are deliberately
+    # adversarial retrievals and would distort the picture of the mainstream
+    # media landscape.
+    items = [it for it in state.get("evidence_items", []) if it.get("agent") == "query"]
+    metrics = media_metrics.compute(items)
+    metrics_block = media_metrics.render_for_prompt(metrics)
+
     sub_initial: MediaState = {
         "topic": state["topic"],
         "directive": state.get("host_directive") or "",
         "prior_sources": prior_sources,
         "prior_evidence": "\n\n".join(evidence_pieces) or "(none)",
+        "metrics": metrics,
+        "metrics_block": metrics_block,
         "media_profile": {},
         "media_summary": "",
     }
 
-    result = _subgraph.invoke(sub_initial)
+    with usage.scope() as tokens:
+        result = _subgraph.invoke(sub_initial)
 
-    # Confidence: high if we had real sources to profile, low otherwise
-    conf = 0.7 if prior_sources else 0.3
+    # Confidence now reflects how much independent evidence there actually is,
+    # rather than merely whether any URL showed up.
+    n_stories = metrics.get("n_independent_stories") or 0
+    conf = 0.3 if n_stories == 0 else min(0.9, 0.4 + 0.1 * n_stories)
 
     return {
         "agent_results": [{
             "agent_name": "media",
             "content": result["media_summary"],
             "sources": prior_sources[:10],  # carry forward the URLs for report citation
-            "confidence": conf,
+            "confidence": round(conf, 2),
         }],
-        "total_tokens": 500,
+        "total_tokens": tokens.total_tokens,
     }
