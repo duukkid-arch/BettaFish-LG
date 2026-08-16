@@ -1,12 +1,28 @@
-"""Report Agent: synthesizes a final Markdown report from all agent contributions."""
+"""Report Agent: synthesizes the final Markdown report from all contributions.
+
+Section 6 changed shape. v1 handed two truncated report bodies to an LLM and
+asked for a diff, which is how a demo report ended up asserting conclusions
+the previous report never contained. Now:
+
+    extract_claims  -> LLM turns THIS report into atomic (aspect, claim, stance)
+    build_evolution -> pure function diffs the aspect table against the prior
+                       run and renders section 6, quoting prior claims verbatim
+                       out of the database
+
+Section 7 is the convergence appendix: why the run stopped when it did.
+"""
 from datetime import datetime
 from pathlib import Path
-from typing import TypedDict, List, Optional
+from typing import TypedDict, List, Optional, Dict, Any
+
 from langgraph.graph import StateGraph, END, START
 from langchain_core.messages import SystemMessage
 
 from tools.llm import get_llm
-from memory.sqlite_memory import save_report, get_latest_report
+from tools import usage
+from memory.sqlite_memory import save_report, get_latest_report, save_usage
+from memory import claims as claims_mod
+from graph import convergence
 from graph.state import OverallState
 
 
@@ -15,15 +31,18 @@ class ReportState(TypedDict):
     session_id: str
     all_evidence: str
     all_sources: List[str]
-    prior_report_md: Optional[str]      # for diff
+    prior_report: Optional[Dict[str, Any]]
+    prior_claims: List[Dict[str, str]]
+    current_claims: List[Dict[str, str]]
+    challenges: List[Dict[str, Any]]
+    convergence_log: List[Dict[str, Any]]
+    convergence_verdict: Optional[Dict[str, Any]]
     report_md: str
     summary: str
     saved_path: str
+    run_id: Optional[int]
 
 
-# ──────────────────────────────────────────────────────────────────────────
-# Node 1: synthesize the main 5-section report
-# ──────────────────────────────────────────────────────────────────────────
 REPORT_PROMPT = """你是一名资深舆情分析师。请基于以下多 Agent 调研结果，撰写一份结构化舆情分析报告。
 
 分析主题：{topic}
@@ -45,7 +64,7 @@ REPORT_PROMPT = """你是一名资深舆情分析师。请基于以下多 Agent 
 （300-400 字，整合 Insight Agent 的深度洞察，按维度展开）
 
 ## 4. 媒体生态与叙事
-（200-300 字，整合 Media Agent 的媒体格局分析）
+（200-300 字，整合 Media Agent 的媒体格局分析。其中的统计量已由程序计算，只能引用，不得新造数字。）
 
 ## 5. 风险提示与展望
 （200-300 字，融入 Devil's Advocate 提出的关键质疑，给出可追踪的信号）
@@ -54,75 +73,50 @@ REPORT_PROMPT = """你是一名资深舆情分析师。请基于以下多 Agent 
 - 不重复同一信息——各段聚焦不同层次
 - 引用具体数字与事实，不要空泛
 - 末尾不要写"总的来说"这种废话
-- 不要添加"参考资料"段落（系统会自动追加）
+- 不要自行添加第 6、7 节或"参考资料"段落（系统会自动追加）
 """
 
 
 def synthesize_report(state: ReportState) -> dict:
     llm = get_llm(tier="premium", temperature=0.5)
     prompt = REPORT_PROMPT.format(topic=state["topic"], evidence=state["all_evidence"])
-    report_body = llm.invoke([SystemMessage(content=prompt)]).content.strip()
-    return {"report_md": report_body}
+    return {"report_md": llm.invoke([SystemMessage(content=prompt)]).content.strip()}
 
 
-# ──────────────────────────────────────────────────────────────────────────
-# Node 2: if a prior report exists, append an evolution diff section
-# ──────────────────────────────────────────────────────────────────────────
-DIFF_PROMPT = """你正在为舆情演变追踪生成对比段落。
-
-主题：{topic}
-
-【上一次的报告】（早先生成）：
-{prior}
-
-【本次的报告】（刚生成）：
-{current}
-
-请生成一段 Markdown 内容，标题为 "## 6. 自上次分析以来的变化"，必须按以下结构：
-
-## 6. 自上次分析以来的变化
-
-**【新增】**
-- 列出本次出现但上次没有的关键事实/判断/数据（每条 1 句话）
-
-**【反转】**
-- 列出与上次结论方向相反的判断（每条 1 句话，说明为什么反转）
-
-**【失效/淘汰】**
-- 列出上次提到但本次不再相关的信号（每条 1 句话）
-
-**【持续】**
-- 列出两次都强调、仍然成立的核心判断（不超过 2 条）
-
-要求：
-- 客观对比，不要发明上次没有的内容
-- 如果某一类（新增/反转/失效）确实没有，写 "无显著变化"
-- 不要超过 250 字
-"""
+def extract_claims_node(state: ReportState) -> dict:
+    """The only generative step in the evolution pipeline."""
+    prior_aspects = [c["aspect"] for c in state.get("prior_claims", [])]
+    try:
+        current = claims_mod.extract_claims(state["topic"], state["report_md"], prior_aspects)
+    except Exception as e:
+        print(f"[claims] extraction failed: {type(e).__name__}: {e}")
+        current = []
+    return {"current_claims": current}
 
 
-def append_evolution_diff(state: ReportState) -> dict:
-    prior_md = state.get("prior_report_md")
-    if not prior_md:
-        # First-ever run, no diff to append
+def build_evolution(state: ReportState) -> dict:
+    """Pure. No model call, so it cannot invent a prior conclusion."""
+    prior = state.get("prior_claims") or []
+    current = state.get("current_claims") or []
+    if not prior or not current:
         return {}
 
-    llm = get_llm(tier="default", temperature=0.3)
-    prompt = DIFF_PROMPT.format(
-        topic=state["topic"],
-        prior=prior_md[:4000],  # truncate to control tokens
-        current=state["report_md"][:4000],
-    )
-    diff_section = llm.invoke([SystemMessage(content=prompt)]).content.strip()
-
-    return {
-        "report_md": state["report_md"] + "\n\n" + diff_section,
-    }
+    diff = claims_mod.diff_claims(prior, current)
+    prior_time = (state.get("prior_report") or {}).get("created_at")
+    section = claims_mod.render_evolution_section(diff, prior_time)
+    return {"report_md": state["report_md"] + "\n\n" + section}
 
 
-# ──────────────────────────────────────────────────────────────────────────
-# Node 3: produce a one-sentence summary for memory
-# ──────────────────────────────────────────────────────────────────────────
+def append_convergence_appendix(state: ReportState) -> dict:
+    log = state.get("convergence_log") or []
+    if not log:
+        return {}
+    appendix = convergence.render_appendix(log, state.get("convergence_verdict"))
+    if not appendix:
+        return {}
+    return {"report_md": state["report_md"] + "\n\n" + appendix}
+
+
 SUMMARY_PROMPT = """以下是一份舆情分析报告。请用 ONE 中文句子（≤50 字）提炼其最核心结论，要包含核心判断与关键依据。
 
 报告：
@@ -136,26 +130,17 @@ def extract_summary(state: ReportState) -> dict:
     llm = get_llm(tier="default", temperature=0.2)
     prompt = SUMMARY_PROMPT.format(report=state["report_md"][:3000])
     summary = llm.invoke([SystemMessage(content=prompt)]).content.strip()
-    # Strip quotes if model wrapped it
-    summary = summary.strip('"\'""''')
-    return {"summary": summary}
+    return {"summary": summary.strip('"\'""''')}
 
 
-# ──────────────────────────────────────────────────────────────────────────
-# Node 4: append sources + save to disk + persist to SQLite
-# ──────────────────────────────────────────────────────────────────────────
 def finalize_and_save(state: ReportState) -> dict:
-    # Append sources section
     sources_section = ""
     if state["all_sources"]:
         unique_sources = list(dict.fromkeys(state["all_sources"]))
-        sources_section = "\n\n## 参考资料\n" + "\n".join(
-            f"- {url}" for url in unique_sources[:15]
-        )
+        sources_section = "\n\n## 参考资料\n" + "\n".join(f"- {url}" for url in unique_sources[:15])
 
     final_md = state["report_md"] + sources_section
 
-    # Save to disk
     out_dir = Path("reports")
     out_dir.mkdir(exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -163,43 +148,54 @@ def finalize_and_save(state: ReportState) -> dict:
     filepath = out_dir / f"{timestamp}_{safe_topic}.md"
     filepath.write_text(final_md, encoding="utf-8")
 
-    # Persist to SQLite for future evolution tracking
+    run_id = None
     try:
-        save_report(
+        run_id = save_report(
             topic=state["topic"],
             session_id=state.get("session_id", "default"),
             report_md=final_md,
             summary=state.get("summary", ""),
         )
+        claims_mod.save_claims(run_id, state["topic"], state.get("current_claims") or [])
+
+        # Challenges get their aspect attached here, where both this run's
+        # claims and its challenges are in hand. Without an aspect they are
+        # not gradeable later, so retro.py skips them rather than guessing.
+        challenges = claims_mod.attach_aspects(
+            state.get("challenges") or [], state.get("current_claims") or []
+        )
+        claims_mod.save_challenges(run_id, state["topic"], challenges)
+
+        snap = usage.run_total()
+        import json as _json
+        save_usage(run_id, state["topic"], snap.total_tokens, snap.cost_cny,
+                   _json.dumps(snap.as_dict(), ensure_ascii=False))
     except Exception as e:
-        # Memory failure must not break the run
         print(f"[memory] save failed: {type(e).__name__}: {e}")
 
-    return {"report_md": final_md, "saved_path": str(filepath)}
+    return {"report_md": final_md, "saved_path": str(filepath), "run_id": run_id}
 
 
-# ──────────────────────────────────────────────────────────────────────────
-# Build subgraph
-# ──────────────────────────────────────────────────────────────────────────
 def build_report_subgraph():
     g = StateGraph(ReportState)
     g.add_node("synthesize_report", synthesize_report)
-    g.add_node("append_evolution_diff", append_evolution_diff)
+    g.add_node("extract_claims", extract_claims_node)
+    g.add_node("build_evolution", build_evolution)
+    g.add_node("append_convergence_appendix", append_convergence_appendix)
     g.add_node("extract_summary", extract_summary)
     g.add_node("finalize_and_save", finalize_and_save)
 
     g.add_edge(START, "synthesize_report")
-    g.add_edge("synthesize_report", "append_evolution_diff")
-    g.add_edge("append_evolution_diff", "extract_summary")
+    g.add_edge("synthesize_report", "extract_claims")
+    g.add_edge("extract_claims", "build_evolution")
+    g.add_edge("build_evolution", "append_convergence_appendix")
+    g.add_edge("append_convergence_appendix", "extract_summary")
     g.add_edge("extract_summary", "finalize_and_save")
     g.add_edge("finalize_and_save", END)
 
     return g.compile()
 
 
-# ──────────────────────────────────────────────────────────────────────────
-# Wrapper
-# ──────────────────────────────────────────────────────────────────────────
 _subgraph = None
 
 
@@ -208,7 +204,6 @@ def report_agent_node(state: OverallState) -> dict:
     if _subgraph is None:
         _subgraph = build_report_subgraph()
 
-    # Collect all evidence
     evidence_pieces: List[str] = []
     all_sources: List[str] = []
     for r in state.get("agent_results", []):
@@ -219,22 +214,29 @@ def report_agent_node(state: OverallState) -> dict:
         )
         all_sources.extend(r.get("sources", []))
 
-    # Look up prior report for diff
     prior = get_latest_report(state["topic"], state.get("session_id"))
-    prior_md = prior["report_md"] if prior else None
+    prior_claims = claims_mod.get_prior_claims(state["topic"]) if prior else []
+    verdict = state.get("convergence") or {}
 
     sub_initial: ReportState = {
         "topic": state["topic"],
         "session_id": state.get("session_id", "default"),
         "all_evidence": "\n\n".join(evidence_pieces) or "(no evidence collected)",
         "all_sources": all_sources,
-        "prior_report_md": prior_md,
+        "prior_report": prior,
+        "prior_claims": prior_claims,
+        "current_claims": [],
+        "challenges": state.get("challenges") or [],
+        "convergence_log": verdict.get("log") or [],
+        "convergence_verdict": verdict or None,
         "report_md": "",
         "summary": "",
         "saved_path": "",
+        "run_id": None,
     }
 
-    result = _subgraph.invoke(sub_initial)
+    with usage.scope() as tokens:
+        result = _subgraph.invoke(sub_initial)
 
     return {
         "agent_results": [{
@@ -244,5 +246,5 @@ def report_agent_node(state: OverallState) -> dict:
             "confidence": 0.9,
         }],
         "final_report": result["report_md"],
-        "total_tokens": 2000,  # qwen-plus synthesis + diff + summary
+        "total_tokens": tokens.total_tokens,
     }

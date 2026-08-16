@@ -16,5 +16,9 @@ dependencies = [
     "rich>=13.0.0",
 ]
 
+[project.optional-dependencies]
+compatible = ["langchain-openai>=0.2.0"]
+test = ["pytest>=8.0.0"]
+
 [tool.setuptools.packages.find]
-include = ["graph*", "agents*", "memory*", "tools*"]
+include = ["graph*", "agents*", "memory*", "tools*", "analysis*", "eval*"]

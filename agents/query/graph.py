@@ -6,6 +6,7 @@ from langchain_core.messages import SystemMessage, HumanMessage
 
 from tools.llm import get_llm
 from tools.search import search_web
+from tools import usage
 from graph.state import OverallState
 
 
@@ -172,7 +173,21 @@ def query_agent_node(state: OverallState) -> dict:
         "sources": [],
     }
 
-    result = _subgraph.invoke(sub_initial)
+    with usage.scope() as tokens:
+        result = _subgraph.invoke(sub_initial)
+
+    # Raw documents travel forward: the media metrics and the convergence
+    # judge both need the retrieved items, not this agent's prose summary.
+    evidence_items = [
+        {
+            "agent": "query",
+            "title": r.get("title", ""),
+            "url": r.get("url", ""),
+            "content": r.get("content", ""),
+            "published_date": r.get("published_date"),
+        }
+        for r in result.get("search_results", [])
+    ]
 
     return {
         "agent_results": [{
@@ -181,5 +196,6 @@ def query_agent_node(state: OverallState) -> dict:
             "sources": result["sources"],
             "confidence": 0.7 if result["sources"] else 0.3,
         }],
-        "total_tokens": 600,  # rough estimate (planning + summary)
+        "evidence_items": evidence_items,
+        "total_tokens": tokens.total_tokens,
     }

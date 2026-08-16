@@ -2,12 +2,13 @@
 import os
 from typing import List, Dict, Any
 from dotenv import load_dotenv
-from tavily import TavilyClient
 
 load_dotenv()
 
 
-def _get_client() -> TavilyClient:
+def _get_client():
+    from tavily import TavilyClient  # imported lazily: keeps the graph importable
+
     key = os.getenv("TAVILY_API_KEY")
     if not key:
         raise RuntimeError("TAVILY_API_KEY not set in .env")
@@ -35,6 +36,7 @@ def search_web(query: str, max_results: int = 5) -> List[Dict[str, Any]]:
                 "url": r.get("url", ""),
                 "content": r.get("content", "")[:800],  # truncate to control tokens
                 "score": r.get("score", 0.0),
+                "published_date": r.get("published_date") or r.get("published_time"),
             }
             for r in resp.get("results", [])
         ]

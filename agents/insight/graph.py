@@ -5,6 +5,7 @@ from langgraph.graph import StateGraph, END, START
 from langchain_core.messages import SystemMessage
 
 from tools.llm import get_llm
+from tools import usage
 from graph.state import OverallState
 
 
@@ -220,7 +221,8 @@ def insight_agent_node(state: OverallState) -> dict:
         "insight": "",
     }
 
-    result = _subgraph.invoke(sub_initial)
+    with usage.scope() as tokens:
+        result = _subgraph.invoke(sub_initial)
 
     # Confidence aggregated from sentiment_map
     confidences = [v["confidence"] for v in result["sentiment_map"].values()]
@@ -233,5 +235,5 @@ def insight_agent_node(state: OverallState) -> dict:
             "sources": [],  # Insight doesn't cite URLs; it interprets
             "confidence": round(avg_conf, 2),
         }],
-        "total_tokens": 800,  # rough: dim extraction + sentiment + synthesis
+        "total_tokens": tokens.total_tokens,
     }
